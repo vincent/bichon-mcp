@@ -2,7 +2,7 @@ import os
 import re
 import time
 from collections import Counter
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import html2text as _html2text
 from mcp.server.fastmcp import FastMCP
@@ -30,14 +30,44 @@ def _get_client() -> BichonClient:
     return _client
 
 
-def _iso_to_ts(date_str: str | None) -> int | None:
+def _iso_to_ts(date_str: str | None, end_of_day: bool = False) -> int | None:
+    """Convert an ISO date to Unix **milliseconds** (UTC), as the Bichon API expects.
+
+    With end_of_day=True returns the start of the *next* day, so an exclusive
+    upper bound ("before") makes date_to inclusive of the whole day.
+    """
     if not date_str:
         return None
     try:
         d = date.fromisoformat(date_str)
-        return int(datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp())
     except ValueError:
         return None
+    dt = datetime(d.year, d.month, d.day, tzinfo=timezone.utc)
+    if end_of_day:
+        dt += timedelta(days=1)
+    return int(dt.timestamp() * 1000)
+
+
+def _items_result(items: list) -> dict:
+    """Uniform output shape for list-returning tools (avoids {result: {result: []}})."""
+    return {"count": len(items), "items": items}
+
+
+def _dedupe_envelopes(items: list[dict]) -> list[dict]:
+    """Drop repeated envelopes, keeping the first (most recent-first order).
+
+    The same message archived under several mailboxes/labels comes back as
+    separate envelopes with different ids but identical account/date/subject/from.
+    """
+    seen: set[tuple] = set()
+    out = []
+    for e in items:
+        key = (e.get("account_id"), e.get("date"), e.get("subject"), str(e.get("from")))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(e)
+    return out
 
 
 def _validate_id(value: int, name: str) -> None:
@@ -65,18 +95,18 @@ def _format_envelope(env: dict) -> dict:
 
 
 @mcp.tool()
-async def list_accounts() -> list[dict]:
+async def list_accounts() -> dict:
     """List all email accounts configured in Bichon. Returns account id and email address."""
-    return await _get_client().list_accounts()
+    return _items_result(await _get_client().list_accounts())
 
 
 @mcp.tool()
-async def list_mailboxes(account_id: int) -> list[dict]:
+async def list_mailboxes(account_id: int) -> dict:
     """List mailbox folders for an account (INBOX, Sent, etc.).
     Use list_accounts to find account_id. Returns id, name, total message count, unseen count."""
     _validate_id(account_id, "account_id")
     result = await _get_client().list_mailboxes(account_id)
-    return [
+    return _items_result([
         {
             "id": m["id"],
             "name": m["name"],
@@ -84,7 +114,7 @@ async def list_mailboxes(account_id: int) -> list[dict]:
             "unseen": m.get("unseen", 0),
         }
         for m in result.get("mailboxes", [])
-    ]
+    ])
 
 
 @mcp.tool()
@@ -144,10 +174,10 @@ async def search_emails(
     account_id: int | None = None,
     mailbox_id: int | None = None,
     limit: int = 20,
-) -> list[dict]:
+) -> dict:
     """Search emails by full-text query, date range, sender, and/or mailbox folder.
-    Returns summaries only (no body). Use get_email for full content.
-    date_from/date_to accept ISO dates (YYYY-MM-DD). Max limit is 50.
+    Returns {count, items} with summaries only (no body). Use get_email for full content.
+    date_from/date_to accept ISO dates (YYYY-MM-DD, UTC, both inclusive). Max limit is 50.
     Use list_accounts + list_mailboxes to find account_id and mailbox_id."""
     _validate_str(query, "query", 500)
     _validate_str(sender, "sender", 254)
@@ -161,12 +191,13 @@ async def search_emails(
         text=query or None,
         sender=sender,
         since=_iso_to_ts(date_from),
-        before=_iso_to_ts(date_to),
+        before=_iso_to_ts(date_to, end_of_day=True),
         mailbox_ids=[mailbox_id] if mailbox_id is not None else None,
         account_ids=[account_id] if account_id is not None else None,
         page_size=limit,
     )
-    return [_format_envelope(e) for e in result.get("items", [])]
+    items = _dedupe_envelopes(result.get("items", []))
+    return _items_result([_format_envelope(e) for e in items])
 
 
 @mcp.tool()
@@ -206,7 +237,7 @@ async def list_threads(
     subject_contains: str | None = None,
     sender: str | None = None,
     limit: int = 10,
-) -> list[dict]:
+) -> dict:
     """List email threads by grouping search results on thread_id.
     Returns one entry per thread with message count and latest date."""
     _validate_str(subject_contains, "subject_contains", 500)
@@ -237,7 +268,7 @@ async def list_threads(
                 seen[tid]["latest_from"] = env["from"]
 
     threads = sorted(seen.values(), key=lambda t: t["latest_date"], reverse=True)
-    return threads[:limit]
+    return _items_result(threads[:limit])
 
 
 @mcp.tool()
@@ -247,8 +278,18 @@ async def get_sender_summary(email_address: str) -> dict:
     if not _EMAIL_RE.match(email_address):
         raise ValueError("email_address must be a valid email address")
     client = _get_client()
-    result = await client.search_messages(sender=email_address, page_size=200)
+    addr = email_address.lower()
+    result = await client.search_messages(sender=addr, page_size=200)
     items = result.get("items", [])
+    total = result.get("total_items", len(items))
+
+    if not items:
+        # The API "from" filter is an exact match against the stored From value,
+        # which may be "Name <addr>" or differently cased. Fall back to a text
+        # search and match the address against the From field ourselves.
+        fallback = await client.search_messages(text=addr, page_size=200)
+        items = [e for e in fallback.get("items", []) if addr in str(e.get("from", "")).lower()]
+        total = len(items)
 
     if not items:
         return {"email": email_address, "count": 0}
@@ -259,7 +300,7 @@ async def get_sender_summary(email_address: str) -> dict:
 
     return {
         "email": email_address,
-        "count": result.get("total_items", len(items)),
+        "count": total,
         "first_seen": min(dates),
         "last_seen": max(dates),
         "top_subjects": top_subjects,

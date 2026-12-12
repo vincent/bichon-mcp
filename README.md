@@ -17,6 +17,7 @@ After the initial IMAP sync, the AI only ever calls `localhost:15630`. No extern
 ## Requirements
 
 - Python 3.11+
+- `mcp` 1.x (pinned `<2`; 2.x removed `mcp.server.fastmcp`)
 - [uv](https://github.com/astral-sh/uv) (recommended) or pip
 - Bichon running locally — see [Bichon quickstart](https://github.com/rustmailer/bichon)
 
@@ -114,7 +115,7 @@ All configuration is via environment variables:
 List all email accounts configured in Bichon.
 
 ```
-Returns: [{id, email}]
+Returns: {count, items: [{id, email}]}
 ```
 
 **Example prompt:** *"What email accounts are set up?"*
@@ -128,7 +129,7 @@ List mailbox folders for an account (INBOX, Sent, Drafts, etc.).
 ```
 account_id*  integer  From list_accounts
 
-Returns: [{id, name, total, unseen}]
+Returns: {count, items: [{id, name, total, unseen}]}
 ```
 
 **Example prompt:** *"Show me all mailboxes for my account."*
@@ -169,7 +170,11 @@ account_id   integer  Scope to one account
 mailbox_id   integer  Scope to one mailbox folder
 limit        integer  Max results, default 20, max 50
 
-Returns: [{id, account_id, subject, from, to, date, preview, thread_id, has_attachments}]
+Returns: {count, items: [{id, account_id, subject, from, to, date, preview, thread_id, has_attachments}]}
+
+Dates are UTC and converted to Unix milliseconds for Bichon; `date_to` covers the whole day.
+Envelopes with identical account/date/subject/from (the same message archived under several
+mailboxes/labels) are collapsed into one, so fewer than `limit` items may be returned.
 ```
 
 **Example prompts:**
@@ -202,7 +207,7 @@ subject_contains  string   Filter by subject text (max 500 chars)
 sender            string   Filter by sender (max 254 chars)
 limit             integer  Max threads to return, default 10
 
-Returns: [{thread_id, account_id, subject, latest_from, latest_date, count}]
+Returns: {count, items: [{thread_id, account_id, subject, latest_from, latest_date, count}]}
 ```
 
 **Example prompt:** *"Show me all threads from GitHub notifications."*
@@ -217,6 +222,10 @@ Aggregate stats for a sender: total email count, date range, top subjects.
 email_address*  string  Valid email address (max 254 chars)
 
 Returns: {email, count, first_seen, last_seen, top_subjects}
+
+The address is lowercased and matched with Bichon's `from` filter (exact). If that finds
+nothing, falls back to a text search and matches the address inside the From header
+(e.g. `Name <addr>`); in that case `count` is limited to the 200 results scanned.
 ```
 
 **Example prompt:** *"How many emails have I received from packt@mail.packtpub.com and what are they about?"*
@@ -249,8 +258,9 @@ Claude:
 ## Development
 
 ```bash
-# Install in editable mode
-uv pip install -e .
+# Install in editable mode (with test deps) and run the tests (HTTP is mocked)
+uv pip install -e '.[dev]'
+.venv/bin/pytest
 
 # Verify MCP tools are registered (no Bichon needed)
 python3 -c "
